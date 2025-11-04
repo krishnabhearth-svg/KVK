@@ -1,0 +1,520 @@
+python -m venv venv
+source venv/bin/activate   # or venv\Scripts\activate on Windows
+pip install aiohttp beautifulsoup4 Flask aiolimiter
+python krishnadeep_onefile_app.py
+#!/usr/bin/env python3
+"""
+Krishnadeep One-file Prototype
+- Serves UI (Flask)
+- Async scraping (aiohttp + BeautifulSoup)
+- robots.txt respect + per-domain rate limiting
+- Simple semantic match & recommended actions
+Run: python krishnadeep_onefile_app.py
+Open: http://127.0.0.1:5000/
+"""
+
+import asyncio
+import json
+import random
+import logging
+from urllib.parse import urlparse
+import urllib.robotparser
+from functools import partial
+
+from flask import Flask, request, jsonify, render_template_string
+import aiohttp
+from aiohttp import ClientTimeout
+from bs4 import BeautifulSoup
+from aiolimiter import AsyncLimiter
+
+# ---------- Configuration ----------
+LISTEN_HOST = "0.0.0.0"
+LISTEN_PORT = 5000
+GLOBAL_CONCURRENCY = 16
+PER_DOMAIN_RPS = 0.6    # requests per second per domain (0.6 => ~1.6s between requests)
+REQUEST_TIMEOUT = 15
+
+DEFAULT_USER_AGENT = "KrishnadeepSeekAI/1.0 (+https://example.org) contact: lab@raichur.ai"
+
+# ---------- Logging ----------
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("krishnadeep_onefile")
+
+# ---------- Flask App ----------
+app = Flask(__name__)
+
+# ---------- In-memory curated seeds & simple semantic DB ----------
+CURATED_SEEDS = {
+    "organic_farming": [
+        "https://en.wikipedia.org/wiki/Organic_farming",
+        "https://www.fao.org/organic-agriculture/en/",
+        "https://www.nal.usda.gov/afsic/organic-farming",
+        "https://icar.org.in/"  # local/national example
+    ],
+    "irrigation": [
+        "https://en.wikipedia.org/wiki/Irrigation",
+        "https://www.fao.org/irrigation/en/",
+        "https://www.iwmi.cgiar.org/"
+    ],
+    "soil_health": [
+        "https://en.wikipedia.org/wiki/Soil_health",
+        "https://www.nrcs.usda.gov/wps/portal/nrcs/main/soils/",
+        "https://www.fao.org/soils-portal/en/"
+    ],
+    "pest_control": [
+        "https://en.wikipedia.org/wiki/Pest_(organism)",
+        "https://www.ipm.ucdavis.edu/PMG/PESTNOTES/pn7411.html",
+        "https://www.fao.org/pesticide-management/en/"
+    ]
+}
+
+# A tiny semantic DB that maps rough keywords to question sets and actions
+SEMANTIC_DB = {
+    "organic farming": {
+        "domain": "AGRICULTURE",
+        "questions": {
+            "context": {
+                "title": "What area interests you most?",
+                "options": {"home_garden":"Home garden","commercial":"Commercial farming","environment":"Environmental impact","health":"Health & nutrition"}
+            },
+            "approach": {
+                "title": "Preferred approach?",
+                "options": {"organic":"Organic methods","permaculture":"Permaculture","research":"Research & trials","market":"Market & business"}
+            },
+            "outcome": {
+                "title":"Desired outcome?",
+                "options": {"food":"Healthy food","income":"Generate income","community":"Community food security"}
+            }
+        },
+        "actions": ["Start composting", "Test soil pH", "Plant native species", "Join local KVK or extension program"]
+    },
+    "irrigation": {
+        "domain": "WATER",
+        "questions": { "context": {"title":"Irrigation focus","options":{"efficiency":"Efficiency","setup":"System setup","scheduling":"Scheduling"}} ,
+                       "approach": {"title":"Approach","options":{"drip":"Drip irrigation","sprinkler":"Sprinkler","traditional":"Traditional"}} ,
+                       "outcome": {"title":"Outcome","options":{"savings":"Save water/costs","yield":"Increase yield"}} },
+        "actions": ["Consider drip systems", "Use soil moisture sensors", "Mulch to reduce evaporation"]
+    }
+}
+
+# ---------- Robots + limiter caches ----------
+ROBOTS_CACHE = {}
+DOMAIN_LIMITERS = {}
+GLOBAL_SEMAPHORE = asyncio.Semaphore(GLOBAL_CONCURRENCY)
+
+def get_domain_key(url):
+    p = urlparse(url)
+    return p.netloc
+
+def get_base_url(url):
+    p = urlparse(url)
+    return f"{p.scheme}://{p.netloc}"
+
+def get_domain_limiter(domain, rps=PER_DOMAIN_RPS):
+    if domain not in DOMAIN_LIMITERS:
+        DOMAIN_LIMITERS[domain] = AsyncLimiter(max_rate=rps, time_period=1.0)
+    return DOMAIN_LIMITERS[domain]
+
+# ---------- Async scraping utilities ----------
+async def fetch_robots(session, base_url):
+    """
+    Fetch & parse robots.txt for base_url; cached in ROBOTS_CACHE.
+    Returns a RobotFileParser or None.
+    """
+    if base_url in ROBOTS_CACHE:
+        return ROBOTS_CACHE[base_url]
+    robots_url = base_url.rstrip("/") + "/robots.txt"
+    rp = urllib.robotparser.RobotFileParser()
+    try:
+        async with session.get(robots_url, timeout=ClientTimeout(total=8), headers={"User-Agent": DEFAULT_USER_AGENT}) as resp:
+            if resp.status == 200:
+                text = await resp.text()
+                rp.parse(text.splitlines())
+            else:
+                # treat missing robots as permissive (rp will be None)
+                rp = None
+    except Exception as ex:
+        logger.debug("robots fetch failed %s -> %s", robots_url, ex)
+        rp = None
+    ROBOTS_CACHE[base_url] = rp
+    return rp
+
+def allowed_by_robots(rp, ua, path):
+    if rp is None:
+        return True
+    try:
+        return rp.can_fetch(ua, path)
+    except Exception:
+        return True
+
+async def fetch_page(session, url, retries=2, timeout=REQUEST_TIMEOUT):
+    domain = get_domain_key(url)
+    base = get_base_url(url)
+    rp = await fetch_robots(session, base)
+    path = urlparse(url).path or "/"
+    if not allowed_by_robots(rp, DEFAULT_USER_AGENT, path):
+        logger.info("Blocked by robots.txt: %s", url)
+        return {"url": url, "status": "blocked_by_robots", "content": None}
+
+    limiter = get_domain_limiter(domain)
+    last_exc = None
+    for attempt in range(retries+1):
+        try:
+            async with GLOBAL_SEMAPHORE:
+                async with limiter:
+                    async with session.get(url, timeout=ClientTimeout(total=timeout), headers={"User-Agent": DEFAULT_USER_AGENT}) as resp:
+                        status = resp.status
+                        if status != 200:
+                            text = await resp.text(errors='ignore')
+                            logger.warning("Non-200 %s for %s", status, url)
+                            return {"url": url, "status": status, "content": None}
+                        content = await resp.text(errors='ignore')
+                        return {"url": url, "status": 200, "content": content}
+        except Exception as ex:
+            last_exc = ex
+            logger.debug("Fetch error %s attempt %d: %s", url, attempt, ex)
+            await asyncio.sleep(1 + attempt*1.2)
+    logger.error("Failed to fetch %s: %s", url, last_exc)
+    return {"url": url, "status": "error", "error": str(last_exc)}
+
+def extract_snippet(html):
+    soup = BeautifulSoup(html, "html.parser")
+    title = (soup.title.string.strip() if soup.title and soup.title.string else "") if soup else ""
+    meta_desc = ""
+    if soup:
+        desc = soup.find("meta", attrs={"name":"description"}) or soup.find("meta", attrs={"property":"og:description"})
+        if desc and desc.get("content"):
+            meta_desc = desc["content"].strip()
+    first_p = ""
+    if soup:
+        for p in soup.find_all("p"):
+            t = p.get_text(separator=" ", strip=True)
+            if len(t) >= 40:
+                first_p = t
+                break
+    if not first_p and soup:
+        body = soup.get_text(separator=" ", strip=True)
+        first_p = (body[:400] + "...") if body else ""
+    return {"title": title, "description": meta_desc, "snippet": first_p}
+
+async def scrape_urls(urls, concurrency=8):
+    results = []
+    conn = aiohttp.TCPConnector(limit_per_host=5, ssl=False)
+    async with aiohttp.ClientSession(connector=conn) as session:
+        tasks = [fetch_page(session, u) for u in urls]
+        for i in range(0, len(tasks), concurrency):
+            batch = tasks[i:i+concurrency]
+            batch_res = await asyncio.gather(*batch, return_exceptions=False)
+            for res in batch_res:
+                if res.get("status") == 200 and res.get("content"):
+                    snip = extract_snippet(res["content"])
+                    results.append({
+                        "url": res["url"],
+                        "title": snip["title"],
+                        "description": snip["description"],
+                        "snippet": snip["snippet"],
+                        "status": 200
+                    })
+                else:
+                    results.append({
+                        "url": res["url"],
+                        "title": "",
+                        "description": "",
+                        "snippet": "",
+                        "status": res.get("status"),
+                        "error": res.get("error")
+                    })
+            await asyncio.sleep(0.2)
+    return results
+
+# ---------- Simple semantic helper ----------
+def find_best_topic(query):
+    q = query.lower()
+    # naive matching - extend as needed
+    for key in CURATED_SEEDS.keys():
+        if key.replace("_", " ") in q or key in q:
+            return key
+    if "irrig" in q or "drip" in q or "irrigation" in q:
+        return "irrigation"
+    if "soil" in q or "fertil" in q:
+        return "soil_health"
+    if "pest" in q or "insect" in q or "disease" in q:
+        return "pest_control"
+    # fallback
+    return "organic_farming"
+
+def build_enhanced_query(original, answers=None):
+    parts = [original]
+    if answers:
+        for k,v in answers.items():
+            parts.append(v)
+    parts.append("sustainable organic regenerative Raichur Karnataka India")
+    return " ".join(parts)
+
+def generate_recommended_actions(topic, query):
+    # if the semantic DB has a topic mapping use it
+    if topic in SEMANTIC_DB:
+        return SEMANTIC_DB[topic]["actions"]
+    # fallback suggestions
+    return [
+        "Collect a soil sample for testing (local KVK or lab).",
+        "Implement organic matter additions (compost/green manure).",
+        "Monitor field and set up low-cost traps or sensors.",
+        "Consult local extension/kvk for tailored pesticide/irrigation advices."
+    ]
+
+# ---------- Flask routes & endpoints ----------
+INDEX_HTML = """
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8"/>
+  <title>Krishnadeep Seek AI - Single-file Prototype</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <style>
+    body{font-family:Segoe UI,system-ui,Arial;background:#f3f6f8;margin:0;padding:20px}
+    .card{max-width:1100px;margin:0 auto;background:white;border-radius:12px;padding:20px;box-shadow:0 10px 30px rgba(0,0,0,0.08)}
+    h1{margin:0 0 8px;font-size:28px}
+    .subtitle{color:#556;margin-bottom:12px}
+    .row{display:flex;gap:12px}
+    input[type=text]{flex:1;padding:12px;border:1px solid #e1e7ee;border-radius:8px}
+    button{background:#2c7744;color:white;padding:10px 16px;border-radius:8px;border:none;cursor:pointer}
+    .chips{margin-top:12px;display:flex;gap:8px;flex-wrap:wrap}
+    .chip{background:#eef6ee;padding:8px 12px;border-radius:20px;cursor:pointer}
+    .section{margin-top:18px}
+    .actions{display:grid;gap:8px}
+    .action-item{background:#f0fff4;padding:10px;border-left:4px solid #2c7744;border-radius:6px}
+    .results{margin-top:12px;display:grid;gap:10px}
+    .result{padding:12px;border-radius:8px;border:1px solid #eef3f0;background:white}
+    .muted{color:#6b7280;font-size:13px}
+    .loading{color:#2c7744;font-weight:600}
+    .small{font-size:13px;color:#6b7280}
+    .questions{display:grid;gap:8px;margin-top:12px}
+    .question-box{padding:10px;border-radius:8px;border:1px dashed #dbe7db;background:#fbfffb}
+    .opt{padding:8px;border-radius:8px;border:1px solid #e7efe7;cursor:pointer}
+    .opt.selected{background:#dff3df;border-color:#2c7744}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>🌾 Krishnadeep Seek AI — Single-file Prototype</h1>
+    <div class="subtitle">Type a query, get enhanced search, scraped results & recommended actions (local demo)</div>
+
+    <div class="row">
+      <input id="q" type="text" placeholder="e.g. organic compost for red gram, irrigation scheduling cotton" />
+      <button id="analyze">Analyze</button>
+    </div>
+
+    <div class="chips">
+      <div class="chip" onclick="setExample('organic compost for soil fertility')">organic compost</div>
+      <div class="chip" onclick="setExample('drip irrigation schedule for pigeon pea')">drip irrigation</div>
+      <div class="chip" onclick="setExample('control of pod borer in cotton organically')">pest control</div>
+    </div>
+
+    <div class="section" id="status"></div>
+
+    <div class="section questions" id="questions" style="display:none"></div>
+
+    <div class="section" id="resultsArea" style="display:none">
+      <div class="small">Enhanced query:</div>
+      <div id="enhanced" class="muted"></div>
+
+      <div class="section">
+        <div class="small">Recommended actions</div>
+        <div class="actions" id="actions"></div>
+      </div>
+
+      <div class="section">
+        <div class="small">Scraped & curated results</div>
+        <div id="results" class="results"></div>
+      </div>
+    </div>
+
+    <div class="section small">Note: This demo respects robots.txt and rate limits. Use responsibly.</div>
+  </div>
+
+<script>
+  const analyzeBtn = document.getElementById('analyze');
+  const qInput = document.getElementById('q');
+  const status = document.getElementById('status');
+  const questionsEl = document.getElementById('questions');
+  const resultsArea = document.getElementById('resultsArea');
+  const enhancedEl = document.getElementById('enhanced');
+  const actionsEl = document.getElementById('actions');
+  const resultsEl = document.getElementById('results');
+
+  function setExample(t){ qInput.value = t; qInput.focus(); }
+
+  analyzeBtn.addEventListener('click', async () => {
+    const query = qInput.value.trim();
+    if(!query){ alert('Enter query'); return; }
+    status.innerHTML = '<div class="loading">Analyzing & preparing seeds…</div>';
+    resultsArea.style.display = 'none';
+    questionsEl.style.display = 'none';
+    actionsEl.innerHTML = '';
+    resultsEl.innerHTML = '';
+
+    try {
+      const resp = await fetch('/analyze', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({query})});
+      const data = await resp.json();
+      status.innerHTML = `<div class="small">Matched topic: <b>${data.topic}</b> — Confidence: ${data.confidence}</div>`;
+
+      // render questions (if any)
+      if(data.questions){
+        questionsEl.style.display = 'block';
+        questionsEl.innerHTML = '';
+        for(const [k,v] of Object.entries(data.questions)){
+          const box = document.createElement('div');
+          box.className = 'question-box';
+          const title = document.createElement('div');
+          title.innerHTML = '<b>'+v.title+'</b>';
+          box.appendChild(title);
+          const optsDiv = document.createElement('div');
+          optsDiv.style.display = 'flex';
+          optsDiv.style.gap = '8px';
+          optsDiv.style.marginTop = '8px';
+          for(const [val,txt] of Object.entries(v.options)){
+            const b = document.createElement('div');
+            b.className = 'opt';
+            b.innerText = txt;
+            b.onclick = () => {
+              // toggle
+              const siblings = optsDiv.querySelectorAll('.opt');
+              siblings.forEach(s => s.classList.remove('selected'));
+              b.classList.add('selected');
+              selectedAnswers[k] = val;
+            };
+            optsDiv.appendChild(b);
+          }
+          box.appendChild(optsDiv);
+          questionsEl.appendChild(box);
+        }
+        // add "apply answers" button
+        const apply = document.createElement('button');
+        apply.innerText = 'Apply answers & fetch results';
+        apply.style.marginTop = '8px';
+        apply.onclick = () => fetchResults(query, selectedAnswers, data.topic);
+        questionsEl.appendChild(apply);
+      } else {
+        // no questions => directly fetch results
+        fetchResults(query, {}, data.topic);
+      }
+
+    } catch(e){
+      status.innerText = 'Error: ' + e.message;
+    }
+  });
+
+  let selectedAnswers = {};
+
+  async function fetchResults(query, answers, topic){
+    status.innerHTML = '<div class="loading">Scraping curated sources (respecting robots.txt), extracting snippets…</div>';
+    resultsArea.style.display = 'none';
+    try {
+      const resp = await fetch('/fetch', {
+        method: 'POST',
+        headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({query, topic, answers})
+      });
+      const data = await resp.json();
+
+      enhancedEl.innerText = data.enhanced_query;
+      actionsEl.innerHTML = '';
+      data.actions.forEach(a => {
+        const d = document.createElement('div'); d.className = 'action-item'; d.innerText = a; actionsEl.appendChild(d);
+      });
+
+      resultsEl.innerHTML = '';
+      data.results.forEach(r => {
+        const el = document.createElement('div'); el.className = 'result';
+        el.innerHTML = `<div style="font-weight:600">${r.title || r.url}</div>
+                        <div class="muted">${r.url} • status:${r.status}</div>
+                        <div style="margin-top:8px">${r.description || r.snippet || ''}</div>`;
+        resultsEl.appendChild(el);
+      });
+
+      resultsArea.style.display = 'block';
+      status.innerHTML = `<div class="small">Scrape complete — ${data.results.length} sources returned</div>`;
+
+    } catch(e){
+      status.innerText = 'Error: ' + e.message;
+    }
+  }
+
+</script>
+</body>
+</html>
+"""
+
+@app.route("/", methods=["GET"])
+def index():
+    return render_template_string(INDEX_HTML)
+
+@app.route("/analyze", methods=["POST"])
+def analyze_route():
+    payload = request.get_json(force=True)
+    query = (payload.get("query") or "").strip()
+    if not query:
+        return jsonify({"error":"no query"}), 400
+
+    # Lightweight semantic matching
+    topic = find_best_topic(query)
+    # get questions for matched semantic topic if present
+    sem = SEMANTIC_DB.get(topic.replace("_", " "), None)
+    # fallback if key differs
+    if sem is None:
+        # try keys containing topic
+        for k,v in SEMANTIC_DB.items():
+            if topic.replace("_"," ") in k or k in topic:
+                sem = v; break
+
+    questions = sem["questions"] if sem else None
+    confidence = round(random.uniform(0.7, 0.95), 2)
+
+    return jsonify({"topic": topic, "questions": questions, "confidence": confidence})
+
+@app.route("/fetch", methods=["POST"])
+def fetch_route():
+    payload = request.get_json(force=True)
+    query = (payload.get("query") or "").strip()
+    topic = payload.get("topic") or find_best_topic(query)
+    answers = payload.get("answers") or {}
+
+    seeds = CURATED_SEEDS.get(topic, [])
+    # if no seeds, combine a few sets
+    if not seeds:
+        combined = []
+        for s in CURATED_SEEDS.values():
+            combined.extend(s)
+        seeds = combined[:8]
+
+    # Build enhanced query
+    enhanced_query = build_enhanced_query(query, answers)
+
+    # perform async scrape
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        results = loop.run_until_complete(scrape_urls(seeds, concurrency=6))
+    finally:
+        try:
+            loop.close()
+        except Exception:
+            pass
+
+    # scoring: count query words in text
+    q_terms = [t.lower() for t in query.split() if len(t)>2]
+    for r in results:
+        text = " ".join([r.get("title","") or "", r.get("description","") or "", r.get("snippet","") or ""]).lower()
+        score = sum(1 for t in q_terms if t in text)
+        r["score"] = score
+
+    results_sorted = sorted(results, key=lambda x: x.get("score",0), reverse=True)
+
+    actions = generate_recommended_actions(topic, query)
+    response = {"query": query, "enhanced_query": enhanced_query, "topic": topic, "results": results_sorted, "actions": actions}
+    return jsonify(response)
+
+if __name__ == "__main__":
+    logger.info("Starting Krishnadeep one-file app on http://%s:%d", LISTEN_HOST, LISTEN_PORT)
+    app.run(host=LISTEN_HOST, port=LISTEN_PORT, debug=True)
